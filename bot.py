@@ -253,27 +253,27 @@ class Regroup(Exception):
 def send_lines(phone,text,mid=None,token=None,start=0,watch=False):
     lines = [s.strip() for s in text.splitlines() if s.strip()]
     result = {}
-    sent = []
+    sent = lines[:start]
     for i,line in enumerate(lines[start:],start):
         delay = typing_time(line)
         log('BURBUJA',parte=i+1,total=len(lines),segundos=round(delay,2))
-        if watch and i == 0:
-            while delay > 0:
-                if more_text(phone,mid):
-                    raise Regroup()
-                step = min(.25, delay)
-                time.sleep(step)
-                delay -= step
-            if more_text(phone,mid):
+        deadline = time.monotonic() + delay
+        while True:
+            if watch and i == 0 and more_text(phone,mid):
                 raise Regroup()
-        else:
-            time.sleep(delay)
-        if token is not None:
-            with db() as check:
-                if not check.execute('SELECT 1 FROM timers WHERE phone=? AND due=?',(phone,token)).fetchone():
-                    break
-                if check.execute('SELECT 1 FROM queue WHERE phone=? AND msg IS NOT NULL',(phone,)).fetchone():
-                    break
+            if token is not None or (watch and i > 0):
+                with db() as check:
+                    pending = check.execute("""SELECT 1 FROM queue WHERE phone=?
+                        AND msg IS NOT NULL AND id IS NOT ? LIMIT 1""",(phone,mid)).fetchone()
+                    stale = token is not None and not check.execute(
+                        'SELECT 1 FROM timers WHERE phone=? AND due=?',(phone,token)).fetchone()
+                if pending or stale:
+                    log('INTERRUMPIDA',enviadas=i,canceladas=len(lines)-i)
+                    return result,'\n'.join(sent)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(.15,left))
         result = post(base+'/message/sendText/'+quote(instance,safe=''),
                       {'apikey':env['EVOLUTION_API_KEY']},{'number':phone,'text':line})
         if isinstance(result,dict) and result.get('status')=='ERROR':
@@ -339,7 +339,9 @@ def process():
             reply = answer
         stage = 'Evolution'
         log('ENVIANDO',id=tag(mid))
-        result,_ = send_lines(phone,reply,mid=mid,start=start,watch=not command(msg))
+        result,delivered = send_lines(phone,reply,mid=mid,start=start,watch=not command(msg))
+        if not forget and not control:
+            history[-1] = turn('model',delivered)
         status = result.get('status') if isinstance(result,dict) else None
         log('EVOLUTION',id=tag(mid),estado=status if status in ('PENDING','SERVER_ACK','DELIVERY_ACK','READ','ERROR','SUCCESS') else 'otro')
         stage = 'SQLite'
