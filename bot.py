@@ -7,6 +7,14 @@ from urllib.parse import quote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 env = os.environ
+# Escala de pausas: 10 = base, 5 = mitad, 0 = sin espera artificial.
+try:
+    PAUSA = float(env.get("LUNA_PAUSA", "10"))
+    if not 0 <= PAUSA <= 100:
+        raise ValueError
+except ValueError:
+    print("[LUNA] LUNA_PAUSA inválida (0-100), se usa 10", flush=True)
+    PAUSA = 10.0
 secret = env['WEBHOOK_SECRET']
 assert re.fullmatch('[a-zA-Z0-9_-]{32,128}', secret)
 instance = env['EVOLUTION_INSTANCE']
@@ -163,23 +171,7 @@ def typing_time(line):
     # Fast keyboard bursts for laughter, otherwise 5–7 characters per second.
     laugh = re.fullmatch(r'[ajhksgdflx]{5,}', line, re.I) and 'j' in line.lower()
     speed = random.uniform(10,15) if laugh else random.uniform(5,7)
-    return min(16.0,random.uniform(.25,.55) + len(line)/speed)
-
-def show_typing(phone, delay):
-    # Evolution may wait for the entire composing interval before responding.
-    started = time.monotonic()
-    if env.get('LUNA_TYPING','1').lower() not in ('0','false','off'):
-        try:
-            payload = {'number':phone,'presence':'composing','delay':round(delay*1000)}
-            req = Request(base+'/chat/sendPresence/'+quote(instance,safe=''),
-                          json.dumps(payload).encode(),
-                          {'Content-Type':'application/json','apikey':env['EVOLUTION_API_KEY']})
-            with urlopen(req,timeout=delay+2) as response:
-                log('ESCRIBIENDO',http=response.status)
-        except Exception as err:
-            log('PRESENCIA_FALLIDA',error=type(err).__name__,http=getattr(err,'code',0))
-    time.sleep(max(0,delay-(time.monotonic()-started)))
-
+    return min(16.0,random.uniform(.25,.55) + len(line)/speed) * 0.8 * (PAUSA / 10)
 
 def send_lines(phone,text,mid=None,token=None,start=0):
     lines = [s.strip() for s in text.splitlines() if s.strip()]
@@ -188,7 +180,7 @@ def send_lines(phone,text,mid=None,token=None,start=0):
     for i,line in enumerate(lines[start:],start):
         delay = typing_time(line)
         log('BURBUJA',parte=i+1,total=len(lines),segundos=round(delay,2))
-        show_typing(phone, delay)
+        time.sleep(delay)
         if token is not None:
             with db() as check:
                 if not check.execute('SELECT 1 FROM timers WHERE phone=? AND due=?',(phone,token)).fetchone():
