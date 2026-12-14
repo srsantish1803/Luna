@@ -173,14 +173,70 @@ def typing_time(line):
     speed = random.uniform(10,15) if laugh else random.uniform(5,7)
     return min(16.0,random.uniform(.25,.55) + len(line)/speed) * 0.8 * (PAUSA / 10)
 
-def send_lines(phone,text,mid=None,token=None,start=0):
+# Independent from LUNA_PAUSA, which controls outgoing typing delays.
+QUIET_SECONDS = 5.0
+COMMANDS = {'/pausa', '/activar', '/olvidar'}
+
+def next_batch(c):
+    # Only one worker consumes queue. Webhook writers can append at any time.
+    pending = c.execute("""SELECT q.id,q.phone,q.msg,q.tries,q.stamp,coalesce(o.pos,0)
+        FROM queue q LEFT JOIN outgoing o ON o.id=q.id
+        WHERE q.msg IS NOT NULL ORDER BY q.rowid""").fetchall()
+    groups = {}
+    for item in pending:
+        groups.setdefault(item[1], []).append(item)
+    now = time.time()
+    for items in groups.values():
+        mid, phone, msg, tries, stamp, pos = items[0]
+        if pos or msg.lower() in COMMANDS:
+            return mid, phone, msg, tries
+        batch = []
+        for item in items:
+            if item[2].lower() in COMMANDS:
+                break
+            batch.append(item)
+        if now - batch[-1][4] < QUIET_SECONDS:
+            continue
+        if len(batch)>1:
+            msg = '\n'.join(item[2] for item in batch)
+            # Keep individual IDs for webhook deduplication across restarts.
+            with c:
+                c.execute('DELETE FROM outgoing WHERE id=?',(mid,))
+                c.execute('UPDATE queue SET msg=?,stamp=?,tries=0 WHERE id=?',
+                          (msg,batch[-1][4],mid))
+                c.executemany('UPDATE queue SET msg=NULL WHERE id=?',[(x[0],) for x in batch[1:]])
+            tries = 0
+            log('AGRUPADOS',cantidad=len(batch),id=tag(mid))
+        return mid,phone,msg,tries
+
+def more_text(phone,mid):
+    with db() as c:
+        row = c.execute("""SELECT msg FROM queue WHERE phone=? AND id<>?
+                        AND msg IS NOT NULL ORDER BY rowid LIMIT 1""",(phone,mid)).fetchone()
+    return bool(row and row[0].lower() not in COMMANDS)
+
+class Regroup(Exception):
+    pass
+
+
+def send_lines(phone,text,mid=None,token=None,start=0,watch=False):
     lines = [s.strip() for s in text.splitlines() if s.strip()]
     result = {}
     sent = []
     for i,line in enumerate(lines[start:],start):
         delay = typing_time(line)
         log('BURBUJA',parte=i+1,total=len(lines),segundos=round(delay,2))
-        time.sleep(delay)
+        if watch and i == 0:
+            while delay > 0:
+                if more_text(phone,mid):
+                    raise Regroup()
+                step = min(.25, delay)
+                time.sleep(step)
+                delay -= step
+            if more_text(phone,mid):
+                raise Regroup()
+        else:
+            time.sleep(delay)
         if token is not None:
             with db() as check:
                 if not check.execute('SELECT 1 FROM timers WHERE phone=? AND due=?',(phone,token)).fetchone():
@@ -200,7 +256,7 @@ def send_lines(phone,text,mid=None,token=None,start=0):
 
 def process():
     c = db()
-    row = c.execute('SELECT id,phone,msg,tries FROM queue WHERE msg IS NOT NULL ORDER BY rowid LIMIT 1').fetchone()
+    row = next_batch(c)
     if not row:
         return False
     mid, phone, msg, tries = row
@@ -249,7 +305,7 @@ def process():
             reply = answer
         stage = 'Evolution'
         log('ENVIANDO',id=tag(mid))
-        result,_ = send_lines(phone,reply,mid=mid,start=start)
+        result,_ = send_lines(phone,reply,mid=mid,start=start,watch=msg.lower() not in COMMANDS)
         status = result.get('status') if isinstance(result,dict) else None
         log('EVOLUTION',id=tag(mid),estado=status if status in ('PENDING','SERVER_ACK','DELIVERY_ACK','READ','ERROR','SUCCESS') else 'otro')
         stage = 'SQLite'
@@ -260,6 +316,8 @@ def process():
             c.execute('DELETE FROM outgoing WHERE id=?',(mid,))
             c.execute('UPDATE queue SET msg=NULL WHERE id=?',(mid,))
             c.execute('DELETE FROM queue WHERE msg IS NULL AND stamp<?',(time.time()-86400,))
+    except Regroup:
+        log('ESPERANDO_MAS_TEXTO',id=tag(mid))
     except Exception as err:
         print('[LUNA] ERROR',stage,tag(mid),type(err).__name__,getattr(err,'code',''),tries+1,flush=True)
         with c:
@@ -325,7 +383,7 @@ def scheduler():
 def worker():
     while True:
         if not process():
-            time.sleep(.4)
+            time.sleep(.15)
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):
