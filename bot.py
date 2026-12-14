@@ -39,25 +39,62 @@ if owner in allowed:
     with db() as c:
         c.execute('INSERT OR IGNORE INTO timers VALUES(?,?)',(owner,next_due()))
 
+DEBUG = env.get('LUNA_DEBUG','1').lower() not in ('0','false','off')
+salt = os.urandom(32)
+
+def tag(value):
+    return hmac.new(salt,str(value).encode(),'sha256').hexdigest()[:8]
+
+def log(step, **info):
+    if DEBUG:
+        print('[LUNA]', step, *(f'{k}={v}' for k,v in info.items()), flush=True)
+
+def domain(jid):
+    if not jid:
+        return 'ausente'
+    suffix = str(jid).partition('@')[2]
+    return suffix if suffix in ('lid','s.whatsapp.net','g.us','broadcast') else 'otro'
+
 def receive(event):
-    if event.get('instance') != instance or event.get('event') not in ('messages.upsert','MESSAGES_UPSERT'):
-        return
+    if event.get('instance') != instance:
+        return log('INSTANCIA_INCORRECTA')
+    if event.get('event') not in ('messages.upsert','MESSAGES_UPSERT'):
+        return log('OTRO_EVENTO')
     d = event['data']
     k = d['key']
-    jid = k['remoteJid']
-    if k.get('fromMe') is not False or k.get('participant'):
-        return
+    jid = k.get('remoteJid') or ''
+    alt = k.get('remoteJidAlt') or ''
+    ref = tag(k.get('id'))
+    log('ENTRADA',ref=ref,jid=domain(jid),alt=domain(alt),
+        senderPn=domain(k.get('senderPn')),participant=bool(k.get('participant')),
+        fromMe=str(k.get('fromMe')) if type(k.get('fromMe')) is bool else 'desconocido')
+    if k.get('fromMe') is not False:
+        return log('FROM_ME_O_AUSENTE',ref=ref)
+    if k.get('participant'):
+        return log('PARTICIPANT',ref=ref)
     if jid.endswith('@lid'):
-        jid = k.get('remoteJidAlt','')
-    phone,_,domain = jid.partition('@')
-    if domain != 's.whatsapp.net' or phone not in allowed:
-        return
+        if not alt:
+            return log('LID_SIN_ALTERNATIVO',ref=ref)
+        jid = alt
+    phone,_,suffix = jid.partition('@')
+    if suffix != 's.whatsapp.net':
+        return log('JID_NO_TELEFONICO',ref=ref)
+    if phone not in allowed:
+        digits = re.sub('[^0-9]','',phone.split(':')[0])
+        return log('NO_AUTORIZADO',ref=ref,digitos=len(digits),
+                   normalizado_permitido=digits in allowed,
+                   coincide_ultimos9=len(digits)>=9 and any(n[-9:]==digits[-9:] for n in allowed))
     m = d.get('message') or {}
     msg = (m.get('conversation') or (m.get('extendedTextMessage') or {}).get('text') or '').strip()
-    if msg and k['id']:
-        with db() as c:
-            c.execute('INSERT OR IGNORE INTO queue(id,phone,msg,stamp) VALUES(?,?,?,?)',
-                      (phone+'-'+k['id'],phone,msg[:4000],time.time()))
+    if not msg:
+        return log('SIN_TEXTO',ref=ref,temporal='ephemeralMessage' in m)
+    if not k.get('id'):
+        return log('SIN_ID',ref=ref)
+    mid = phone+'-'+k['id']
+    with db() as c:
+        added = c.execute('INSERT OR IGNORE INTO queue(id,phone,msg,stamp) VALUES(?,?,?,?)',
+                          (mid,phone,msg[:4000],time.time())).rowcount
+    log('EN_COLA' if added else 'DUPLICADO',ref=ref,id=tag(mid))
 
 def post(url,headers,payload):
     req = Request(url,json.dumps(payload).encode(),{'Content-Type':'application/json',**headers})
@@ -73,6 +110,8 @@ def process():
     if not row:
         return False
     mid, phone, msg, tries = row
+    stage = 'SQLite'
+    log('PROCESANDO',id=tag(mid),intento=tries+1)
     try:
         prev = c.execute('SELECT history FROM chats WHERE phone=?',(phone,)).fetchone()
         history = json.loads(prev[0]) if prev else []
@@ -96,6 +135,8 @@ def process():
                 history[:0] = [turn('user','[Contexto de mensajes espontáneos anteriores]'),
                                turn('model','\n'.join(prior))]
             history.append(turn('user',msg))
+            stage = 'Gemini'
+            log('GEMINI',id=tag(mid))
             result = post('https://generativelanguage.googleapis.com/v1beta/models/'+quote(model,safe='')+':generateContent',
                 {'x-goog-api-key':env['GEMINI_API_KEY']},
                 {'system_instruction':{'parts':[{'text':prompt}]},'contents':history})
@@ -105,8 +146,13 @@ def process():
                 raise ValueError()
             history.append(turn('model',answer))
             reply = answer
-        post(base+'/message/sendText/'+quote(instance,safe=''),{'apikey':env['EVOLUTION_API_KEY']},
+        stage = 'Evolution'
+        log('ENVIANDO',id=tag(mid))
+        result = post(base+'/message/sendText/'+quote(instance,safe=''),{'apikey':env['EVOLUTION_API_KEY']},
              {'number':phone,'text':reply})
+        status = result.get('status') if isinstance(result,dict) else None
+        log('EVOLUTION',id=tag(mid),estado=status if status in ('PENDING','SERVER_ACK','DELIVERY_ACK','READ','ERROR','SUCCESS') else 'otro')
+        stage = 'SQLite'
         with c:
             c.execute('UPDATE timers SET due=? WHERE phone=? AND due IS NOT NULL',(next_due(),phone))
             if not forget and not control:
@@ -114,7 +160,7 @@ def process():
             c.execute('UPDATE queue SET msg=NULL WHERE id=?',(mid,))
             c.execute('DELETE FROM queue WHERE msg IS NULL AND stamp<?',(time.time()-86400,))
     except Exception as err:
-        print('Error de entrega',type(err).__name__,getattr(err,'code',''),tries+1)
+        print('[LUNA] ERROR',stage,tag(mid),type(err).__name__,getattr(err,'code',''),tries+1,flush=True)
         with c:
             c.execute('UPDATE queue SET tries=tries+1,msg=? WHERE id=?',(msg if tries<2 else None,mid))
         time.sleep(2**tries)
@@ -185,18 +231,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
     def do_POST(self):
         if not hmac.compare_digest(self.path.encode(),('/webhook/'+secret).encode()):
+            log('RUTA_O_SECRETO')
             return self.send_error(404)
         try:
             size = int(self.headers.get('Content-Length',0))
             if not 0<size<=1048576:
+                log('TAMANO')
                 return self.send_error(413)
             receive(json.loads(self.rfile.read(size)))
         except (KeyError,TypeError,ValueError,AttributeError):
+            log('FORMATO_INVALIDO')
             return self.send_error(400)
         self.send_response(204)
         self.end_headers()
 
 if __name__=='__main__':
+    log('INICIO',autorizados=len(allowed),automatico_configurado=owner in allowed)
     thread = threading.Thread(target=worker,daemon=True)
     thread.start()
     threading.Thread(target=scheduler,daemon=True).start()
