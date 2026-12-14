@@ -377,7 +377,7 @@ def spontaneous():
             return
         prev = c.execute('SELECT history FROM chats WHERE phone=?',(owner,)).fetchone()
     history = json.loads(prev[0]) if prev else []
-    task = """Inicia tú una conversación con tu pareja. No ha llegado ningún mensaje nuevo.
+    task = """Inicia tú una conversación con tu amigo con derechos, siguiendo tu personalidad. No ha llegado ningún mensaje nuevo.
 Escribe un único WhatsApp breve, espontáneo y distinto de los últimos. Alterna una
 ocurrencia, una broma, un detalle cariñoso o retomar algo que él contó. No reclames
 respuestas, no inventes hechos, evita repetir saludos y no menciones el temporizador.
