@@ -79,7 +79,7 @@ def process():
             if not answer:
                 raise ValueError()
             history.append(turn('model',answer))
-            reply = ('' if prev else 'Holaa, soy Luna, tu amiga virtual con IA 💛\n\n') + answer
+            reply = answer
         post(base+'/message/sendText/'+quote(instance,safe=''),{'apikey':env['EVOLUTION_API_KEY']},
              {'number':phone,'text':reply})
         with c:
