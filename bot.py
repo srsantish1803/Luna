@@ -1,3 +1,4 @@
+import secrets
 import random
 import os, json, sqlite3, time, threading, hmac, re
 from pathlib import Path
@@ -24,6 +25,10 @@ def db():
 
 with db() as con:
     con.executescript("""
+    CREATE TABLE IF NOT EXISTS lid_links(instance TEXT, jid TEXT, phone TEXT,
+        PRIMARY KEY(instance,jid), UNIQUE(instance,phone));
+    CREATE TABLE IF NOT EXISTS link_codes(instance TEXT, phone TEXT, digest TEXT, expires REAL,
+        PRIMARY KEY(instance,phone));
     CREATE TABLE IF NOT EXISTS queue(id TEXT PRIMARY KEY, phone TEXT, msg TEXT, tries INTEGER DEFAULT 0, stamp REAL);
     CREATE TABLE IF NOT EXISTS timers(phone TEXT PRIMARY KEY, due REAL);
     CREATE TABLE IF NOT EXISTS chats(phone TEXT PRIMARY KEY, history TEXT);
@@ -55,6 +60,44 @@ def domain(jid):
     suffix = str(jid).partition('@')[2]
     return suffix if suffix in ('lid','s.whatsapp.net','g.us','broadcast') else 'otro'
 
+def digest(code):
+    return hmac.new(secret.encode(),code.encode(),'sha256').hexdigest()
+
+def vincular(phone):
+    """Run from the private Railway console, never from the public webhook."""
+    if phone not in allowed:
+        raise ValueError('Incluye el número con prefijo internacional en ALLOWED_NUMBERS')
+    code = secrets.token_hex(10)
+    with db() as c:
+        c.execute('DELETE FROM link_codes WHERE expires<=?',(time.time(),))
+        c.execute('INSERT OR REPLACE INTO link_codes VALUES(?,?,?,?)',
+                  (instance,phone,digest(code),time.time()+600))
+    print('Envía desde el WhatsApp autorizado en los próximos 10 minutos:')
+    print('/vincular '+code)
+
+def desvincular(phone):
+    with db() as c:
+        for table in ('link_codes','lid_links'):
+            c.execute(f'DELETE FROM {table} WHERE instance=? AND phone=?',(instance,phone))
+
+def bind_lid(jid,code,ref):
+    if not re.fullmatch(r'[a-f0-9]{20}',code):
+        return log('CODIGO_INVALIDO',ref=ref)
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        row = c.execute('SELECT phone FROM link_codes WHERE instance=? AND digest=? AND expires>?',
+                        (instance,digest(code),time.time())).fetchone()
+        if not row or row[0] not in allowed:
+            return log('CODIGO_INVALIDO_O_VENCIDO',ref=ref)
+        phone = row[0]
+        old = c.execute('SELECT phone FROM lid_links WHERE instance=? AND jid=?',(instance,jid)).fetchone()
+        if old and old[0]!=phone:
+            return log('LID_YA_ASOCIADO',ref=ref)
+        c.execute('DELETE FROM link_codes WHERE instance=? AND phone=?',(instance,phone))
+        c.execute('INSERT OR REPLACE INTO lid_links VALUES(?,?,?)',(instance,jid,phone))
+    log('LID_VINCULADO',ref=ref)
+
+
 def receive(event):
     if event.get('instance') != instance:
         return log('INSTANCIA_INCORRECTA')
@@ -72,10 +115,27 @@ def receive(event):
         return log('FROM_ME_O_AUSENTE',ref=ref)
     if k.get('participant'):
         return log('PARTICIPANT',ref=ref)
+    m = d.get('message') or {}
+    msg = (m.get('conversation') or (m.get('extendedTextMessage') or {}).get('text') or '').strip()
+    if not msg:
+        return log('SIN_TEXTO',ref=ref,temporal='ephemeralMessage' in m)
+    if not k.get('id'):
+        return log('SIN_ID',ref=ref)
+    if msg.lower().startswith('/vincular'):
+        if not re.fullmatch(r'[0-9]+@lid',jid) or alt:
+            return log('VINCULACION_NO_APLICABLE',ref=ref)
+        return bind_lid(jid,msg.partition(' ')[2].strip().lower(),ref)
     if jid.endswith('@lid'):
-        if not alt:
-            return log('LID_SIN_ALTERNATIVO',ref=ref)
-        jid = alt
+        if alt:
+            jid = alt
+        else:
+            with db() as c:
+                row = c.execute('SELECT phone FROM lid_links WHERE instance=? AND jid=?',
+                                (instance,jid)).fetchone()
+            if not row:
+                return log('LID_SIN_VINCULAR',ref=ref)
+            jid = row[0]+'@s.whatsapp.net'
+            log('LID_RECONOCIDO',ref=ref)
     phone,_,suffix = jid.partition('@')
     if suffix != 's.whatsapp.net':
         return log('JID_NO_TELEFONICO',ref=ref)
@@ -84,12 +144,6 @@ def receive(event):
         return log('NO_AUTORIZADO',ref=ref,digitos=len(digits),
                    normalizado_permitido=digits in allowed,
                    coincide_ultimos9=len(digits)>=9 and any(n[-9:]==digits[-9:] for n in allowed))
-    m = d.get('message') or {}
-    msg = (m.get('conversation') or (m.get('extendedTextMessage') or {}).get('text') or '').strip()
-    if not msg:
-        return log('SIN_TEXTO',ref=ref,temporal='ephemeralMessage' in m)
-    if not k.get('id'):
-        return log('SIN_ID',ref=ref)
     mid = phone+'-'+k['id']
     with db() as c:
         added = c.execute('INSERT OR IGNORE INTO queue(id,phone,msg,stamp) VALUES(?,?,?,?)',
