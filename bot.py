@@ -46,12 +46,42 @@ with db() as con:
 # Start only for the designated personal number, and only if already authorized.
 owner = env.get('LUNA_AUTO_NUMBER', next(iter(allowed)) if len(allowed)==1 else '').strip()
 
+with db() as c:
+    c.execute('CREATE TABLE IF NOT EXISTS intervals(phone TEXT PRIMARY KEY, low INTEGER, high INTEGER)')
+
+def interval():
+    with db() as c:
+        return c.execute('SELECT low,high FROM intervals WHERE phone=?',(owner,)).fetchone() or (5,15)
+
 def next_due():
-    return time.time() + random.randint(600, 1800)
+    low,high = interval()
+    return time.time() + random.randint(low*60, high*60)
 
 if owner in allowed:
     with db() as c:
-        c.execute('INSERT OR IGNORE INTO timers VALUES(?,?)',(owner,next_due()))
+        if c.execute('INSERT OR IGNORE INTO intervals VALUES(?,5,15)',(owner,)).rowcount:
+            c.execute('UPDATE timers SET due=? WHERE phone=? AND due IS NOT NULL',
+                      (time.time()+random.randint(300,900),owner))
+        c.execute('INSERT OR IGNORE INTO timers VALUES(?,?)',(owner,time.time()+random.randint(300,900)))
+
+def is_interval(msg):
+    return msg.lower().split(maxsplit=1)[0] == '/intervalo'
+
+def interval_reply(msg):
+    args = msg.split()[1:]
+    if args:
+        if len(args)!=2 or not all(re.fullmatch('[0-9]{1,4}',x) for x in args):
+            return 'usa /intervalo 5 15 (en minutos)'
+        low,high=map(int,args)
+        if not 1 <= low <= high <= 1440:
+            return 'elige de 1 a 1440 minutos, primero el mínimo y luego el máximo'
+        with db() as c:
+            c.execute('INSERT OR REPLACE INTO intervals VALUES(?,?,?)',(owner,low,high))
+    low,high=interval()
+    with db() as c:
+        active=c.execute('SELECT due FROM timers WHERE phone=?',(owner,)).fetchone()
+    label = f'cada {low} min' if low==high else f'cada {low} a {high} min'
+    return label + (' (en pausa)' if not active or active[0] is None else ' 🖤')
 
 DEBUG = env.get('LUNA_DEBUG','1').lower() not in ('0','false','off')
 salt = os.urandom(32)
@@ -175,7 +205,8 @@ def typing_time(line):
 
 # Independent from LUNA_PAUSA, which controls outgoing typing delays.
 QUIET_SECONDS = 5.0
-COMMANDS = {'/pausa', '/activar', '/olvidar'}
+def command(msg):
+    return msg.lower() in ('/pausa','/activar','/olvidar') or is_interval(msg)
 
 def next_batch(c):
     # Only one worker consumes queue. Webhook writers can append at any time.
@@ -188,11 +219,11 @@ def next_batch(c):
     now = time.time()
     for items in groups.values():
         mid, phone, msg, tries, stamp, pos = items[0]
-        if pos or msg.lower() in COMMANDS:
+        if pos or command(msg):
             return mid, phone, msg, tries
         batch = []
         for item in items:
-            if item[2].lower() in COMMANDS:
+            if command(item[2]):
                 break
             batch.append(item)
         if now - batch[-1][4] < QUIET_SECONDS:
@@ -213,7 +244,7 @@ def more_text(phone,mid):
     with db() as c:
         row = c.execute("""SELECT msg FROM queue WHERE phone=? AND id<>?
                         AND msg IS NOT NULL ORDER BY rowid LIMIT 1""",(phone,mid)).fetchone()
-    return bool(row and row[0].lower() not in COMMANDS)
+    return bool(row and not command(row[0]))
 
 class Regroup(Exception):
     pass
@@ -268,7 +299,10 @@ def process():
         start = 0
         forget = msg.lower() == '/olvidar'
         control = phone == owner and msg.lower() in ('/pausa','/activar')
-        if control:
+        if is_interval(msg):
+            control = True
+            reply = interval_reply(msg) if phone==owner else 'solo el contacto de mensajes automáticos puede cambiar el intervalo'
+        elif control:
             pause = msg.lower() == '/pausa'
             with c:
                 c.execute('INSERT OR REPLACE INTO timers VALUES(?,?)',
@@ -305,7 +339,7 @@ def process():
             reply = answer
         stage = 'Evolution'
         log('ENVIANDO',id=tag(mid))
-        result,_ = send_lines(phone,reply,mid=mid,start=start,watch=msg.lower() not in COMMANDS)
+        result,_ = send_lines(phone,reply,mid=mid,start=start,watch=not command(msg))
         status = result.get('status') if isinstance(result,dict) else None
         log('EVOLUTION',id=tag(mid),estado=status if status in ('PENDING','SERVER_ACK','DELIVERY_ACK','READ','ERROR','SUCCESS') else 'otro')
         stage = 'SQLite'
