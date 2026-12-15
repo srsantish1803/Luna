@@ -77,10 +77,15 @@ if owner in allowed:
         c.execute('INSERT OR IGNORE INTO timers VALUES(?,?)',(owner,time.time()+random.randint(300,900)))
 
 def is_interval(msg):
-    return msg.lower().split(maxsplit=1)[0] == '/intervalo'
+    return msg.lower().split(maxsplit=1)[0] in ('/intervalo','/setime')
 
 def interval_reply(msg):
     args = msg.split()[1:]
+    if args and msg.split()[0].lower() == '/setime':
+        match = re.fullmatch(r'([0-9]{1,4})\s*[-–]\s*([0-9]{1,4})', ' '.join(args))
+        if not match:
+            return 'usa /setime 5-10 (en minutos)'
+        args = match.groups()
     if args:
         if len(args)!=2 or not all(re.fullmatch('[0-9]{1,4}',x) for x in args):
             return 'usa /intervalo 5 15 (en minutos)'
@@ -221,8 +226,39 @@ def typing_time(line):
 
 # Independent from LUNA_PAUSA, which controls outgoing typing delays.
 QUIET_SECONDS = 5.0
+HELP_TEXT = """*Luciana · Comandos de WhatsApp*
+
+*Conversación*
+/help — Ver esta guía
+/repeat — Generar otra respuesta desde cero
+/repeat más graciosa — Darle un enfoque nuevo
+/edit más corto — Retocar la última respuesta
+/olvidar — Borrar el historial local de este chat
+
+*Mensajes espontáneos*
+Solo para el número configurado para recibirlos.
+/pausa — Pausar los mensajes espontáneos
+/activar — Reanudarlos
+/setime — Consultar el intervalo y la pausa
+/setime 5-10 — Entre 5 y 10 minutos al azar
+/setime 5-5 — Cada 5 minutos
+/intervalo — Consultar el intervalo
+/intervalo 5 10 — Equivale a /setime 5-10
+Puedes elegir de 1 a 1440 minutos.
+
+*Stickers personales*
+/guardarsticker chisme cuando me cuentes un secreto
+Luego envía el sticker en menos de 5 minutos. Cambia chisme por el nombre que quieras y escribe cuándo usarlo.
+/stickers — Ver nombres y contextos
+/probarsticker chisme — Recibir ese sticker
+/borrarsticker chisme — Eliminarlo
+/cancelarstick — Cancelar el registro pendiente
+
+*Vinculación*
+/vincular CODIGO — Usa el código privado generado en Railway para asociar tu WhatsApp"""
+
 def command(msg):
-    return msg.lower() in ('/pausa','/activar','/olvidar','/repeat') or is_interval(msg) or sticker_command(msg) or msg.lower().split(maxsplit=1)[0] in ('/edit','/repeat')
+    return msg.lower() in ('/pausa','/activar','/olvidar','/repeat','/help') or is_interval(msg) or sticker_command(msg) or msg.lower().split(maxsplit=1)[0] in ('/edit','/repeat')
 
 def next_batch(c):
     # Only one worker consumes queue. Webhook writers can append at any time.
@@ -430,7 +466,7 @@ def send_lines(phone,text,mid=None,token=None,start=0,watch=False):
                 sent.append(line)
             elif not mid is None and not watch:
                 post(base+'/message/sendText/'+quote(instance,safe=''),{'apikey':env['EVOLUTION_API_KEY']},
-                     {'number':phone,'text':'no pude enviar el sticker, revisa los logs de Luna'})
+                     {'number':phone,'text':'no pude enviar el sticker, revisa los logs del bot'})
 
             break
         result = post(base+'/message/sendText/'+quote(instance,safe=''),
@@ -461,7 +497,7 @@ def similar(a,b):
 def fresh_request(history,changes,avoid):
     mode = ('Responde al último mensaje del usuario.' if history and history[-1]['role']=='user'
             else 'Inicia una conversación espontánea con un tema distinto sin inventar mensajes recibidos.')
-    task = (mode+' Crea desde cero una reacción de Luna. Imagina tres ideas y elige solo la más '
+    task = (mode+' Crea desde cero una reacción según tu personalidad. Imagina tres ideas y elige solo la más '
             'distinta de las descartadas. Cambia la intención, el detalle al que reaccionas, '
             'la estructura y el remate. Evita parafrasear o reciclar la misma broma con sinónimos. '
             'Mantén los hechos y la coherencia con el chat. Aplica la guía opcional solo a esta respuesta. '
@@ -488,7 +524,10 @@ def process():
         editing = pieces[0].lower() == '/edit'
         changes = pieces[1].strip() if len(pieces)>1 else ''
         repeat = editing or pieces[0].lower() == '/repeat'
-        if repeat and (not history or history[-1]['role']!='model'):
+        if msg.lower() == '/help':
+            control = True
+            reply = HELP_TEXT
+        elif repeat and (not history or history[-1]['role']!='model'):
             control = True
             reply = 'todavía no tengo una respuesta para repetir'
         elif editing and not changes:
@@ -563,14 +602,21 @@ def process():
                 reply = answer
         stage = 'Evolution'
         log('ENVIANDO',id=tag(mid))
-        result,delivered = send_lines(phone,reply,mid=mid,start=start,watch=not command(msg))
+        if msg.lower() == '/help':
+            result = post(base+'/message/sendText/'+quote(instance,safe=''),
+                          {'apikey':env['EVOLUTION_API_KEY']},{'number':phone,'text':reply})
+            if isinstance(result,dict) and result.get('status')=='ERROR':
+                raise RuntimeError('Evolution rejected help')
+        else:
+            result,delivered = send_lines(phone,reply,mid=mid,start=start,watch=not command(msg))
         if not forget and not control:
             history[-1] = turn('model',delivered)
         status = result.get('status') if isinstance(result,dict) else None
         log('EVOLUTION',id=tag(mid),estado=status if status in ('PENDING','SERVER_ACK','DELIVERY_ACK','READ','ERROR','SUCCESS') else 'otro')
         stage = 'SQLite'
         with c:
-            c.execute('UPDATE timers SET due=? WHERE phone=? AND due IS NOT NULL',(next_due(),phone))
+            if msg.lower() != '/help':
+                c.execute('UPDATE timers SET due=? WHERE phone=? AND due IS NOT NULL',(next_due(),phone))
             if not forget and not control:
                 c.execute('INSERT OR REPLACE INTO chats VALUES(?,?)',(phone,json.dumps(history[-24:])))
             c.execute('DELETE FROM outgoing WHERE id=?',(mid,))
