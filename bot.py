@@ -210,7 +210,7 @@ def typing_time(line):
 # Independent from LUNA_PAUSA, which controls outgoing typing delays.
 QUIET_SECONDS = 5.0
 def command(msg):
-    return msg.lower() in ('/pausa','/activar','/olvidar') or is_interval(msg) or sticker_command(msg)
+    return msg.lower() in ('/pausa','/activar','/olvidar','/repeat') or is_interval(msg) or sticker_command(msg) or msg.lower().split(maxsplit=1)[0] in ('/edit','/repeat')
 
 def next_batch(c):
     # Only one worker consumes queue. Webhook writers can append at any time.
@@ -428,6 +428,32 @@ def send_lines(phone,text,mid=None,token=None,start=0,watch=False):
     return result,'\n'.join(sent)
 
 
+from difflib import SequenceMatcher
+import unicodedata
+
+def similar(a,b):
+    def words(s):
+        s=unicodedata.normalize('NFKD',MARK.sub('',s).lower())
+        s=''.join(x for x in s if not unicodedata.combining(x))
+        return re.findall(r'\w+',re.sub(r'(.)\1{2,}',r'\1',s))
+    x,y=words(a),words(b)
+    if not x or not y:
+        return MARK.sub('',a).strip()==MARK.sub('',b).strip()
+    overlap=len(set(x)&set(y))/len(set(x)|set(y))
+    return overlap>=.58 or SequenceMatcher(None,' '.join(x),' '.join(y)).ratio()>=.68
+
+def fresh_request(history,changes,avoid):
+    mode = ('Responde al último mensaje del usuario.' if history and history[-1]['role']=='user'
+            else 'Inicia una conversación espontánea con un tema distinto sin inventar mensajes recibidos.')
+    task = (mode+' Crea desde cero una reacción de Luna. Imagina tres ideas y elige solo la más '
+            'distinta de las descartadas. Cambia la intención, el detalle al que reaccionas, '
+            'la estructura y el remate. Evita parafrasear o reciclar la misma broma con sinónimos. '
+            'Mantén los hechos y la coherencia con el chat. Aplica la guía opcional solo a esta respuesta. '
+            'No menciones el comando ni las alternativas. Devuelve solo el mensaje final. ')
+    return [turn('user',task+json.dumps(dict(historial=history,guia=changes,
+                descartadas=avoid),ensure_ascii=False))]
+
+
 def process():
     c = db()
     row = next_batch(c)
@@ -442,7 +468,17 @@ def process():
         start = 0
         forget = msg.lower() == '/olvidar'
         control = phone == owner and msg.lower() in ('/pausa','/activar')
-        if sticker_command(msg):
+        pieces = msg.split(maxsplit=1)
+        editing = pieces[0].lower() == '/edit'
+        changes = pieces[1].strip() if len(pieces)>1 else ''
+        repeat = editing or pieces[0].lower() == '/repeat'
+        if repeat and (not history or history[-1]['role']!='model'):
+            control = True
+            reply = 'todavía no tengo una respuesta para repetir'
+        elif editing and not changes:
+            control = True
+            reply = 'usa /edit seguido del cambio que quieres, por ejemplo /edit más corta y sarcástica'
+        elif sticker_command(msg):
             control = True
             reply = manage(phone,msg,mid) or ''
         elif is_interval(msg):
@@ -459,31 +495,56 @@ def process():
                 c.execute('DELETE FROM chats WHERE phone=?',(phone,))
             reply = 'Listo, borré nuestra conversación de mi memoria local 💛'
         else:
-            if history and history[0]['role']=='model':
+            if repeat:
+                previous = history.pop()['parts'][0]['text']
+                avoid = [previous]
+                if editing:
+                    task = ('Edita tu última intervención de WhatsApp siguiendo esta petición de estilo o contenido: '
+                            + json.dumps(changes,ensure_ascii=False)
+                            + '. Mantén lo que no se pidió cambiar. Aplica la edición al mensaje completo, '
+                            'incluidas sus líneas. Devuelve únicamente el resultado, sin mencionar el comando '
+                            'ni explicar la edición. Estos son los datos de contexto: ')
+                    context = {'historial':history,'version_anterior':previous}
+                    contents = [turn('user',task+json.dumps(context,ensure_ascii=False))]
+            elif history and history[0]['role']=='model':
                 prior = []
                 while history and history[0]['role']=='model':
                     prior.append(history.pop(0)['parts'][0]['text'])
                 history[:0] = [turn('user','[Contexto de mensajes espontáneos anteriores]'),
                                turn('model','\n'.join(prior))]
-            history.append(turn('user',msg))
+            if not repeat:
+                history.append(turn('user',msg))
+                contents = history
             cached = c.execute('SELECT reply,pos FROM outgoing WHERE id=?',(mid,)).fetchone()
             if cached:
                 answer,start = cached
             else:
                 stage = 'Gemini'
                 log('GEMINI',id=tag(mid))
-                result = post('https://generativelanguage.googleapis.com/v1beta/models/'+quote(model,safe='')+':generateContent',
-                    {'x-goog-api-key':env['GEMINI_API_KEY']},
-                    {'system_instruction':{'parts':[{'text':instructions(phone)}]},'contents':history})
-                parts = result['candidates'][0]['content']['parts']
-                answer = ''.join(p.get('text','') for p in parts if not p.get('thought')).strip()[:3000]
-                answer = prepare_answer(answer,history,phone)
-                if not answer:
-                    raise ValueError()
-                with c:
-                    c.execute('INSERT INTO outgoing VALUES(?,?,0)',(mid,answer))
-            history.append(turn('model',answer))
-            reply = answer
+                fresh = repeat and not editing
+                for attempt in range(3 if fresh else 1):
+                    if fresh:
+                        contents = fresh_request(history,changes,avoid)
+                    result = post('https://generativelanguage.googleapis.com/v1beta/models/'+quote(model,safe='')+':generateContent',
+                        {'x-goog-api-key':env['GEMINI_API_KEY']},
+                        {'system_instruction':{'parts':[{'text':instructions(phone)}]},'contents':contents})
+                    parts = result['candidates'][0]['content']['parts']
+                    answer = ''.join(p.get('text','') for p in parts if not p.get('thought')).strip()[:3000]
+                    answer = prepare_answer(answer,history,phone)
+                    if not answer:
+                        raise ValueError()
+                    if not fresh or not any(similar(answer,old) for old in avoid):
+                        break
+                    avoid.append(answer)
+                else:
+                    control = True
+                    reply = 'me salió muy parecido otra vez, prueba /repeat con otro tono'
+                if not control:
+                    with c:
+                        c.execute('INSERT INTO outgoing VALUES(?,?,0)',(mid,answer))
+            if not control:
+                history.append(turn('model',answer))
+                reply = answer
         stage = 'Evolution'
         log('ENVIANDO',id=tag(mid))
         result,delivered = send_lines(phone,reply,mid=mid,start=start,watch=not command(msg))
