@@ -25,6 +25,12 @@ assert all(re.fullmatch('[0-9]{7,15}', n) for n in allowed)
 assert instance and env['GEMINI_API_KEY'] and env['EVOLUTION_API_KEY']
 model = env.get('GEMINI_MODEL','').strip() or 'gemini-3-flash-preview'
 prompt = Path('personalidad.txt').read_text()
+prompt += '\nEscribe directo y sin comillas, incluso al bromear, repetir palabras de él o usar sarcasmo.\n'
+
+def sin_comillas(text):
+    text = text.translate(str.maketrans('', '', '"“”„‟«»‹›＂❝❞¿'))
+    return re.sub(r"(?<!\w)['‘’]|['‘’](?!\w)", "", text)
+
 folder = Path(env.get('DATA_DIR','/data'))
 folder.mkdir(exist_ok=True, parents=True)
 
@@ -355,7 +361,7 @@ def manage(phone,msg,mid):
 
 def prepare_answer(text,history,phone):
     matches = MARK.findall(text)
-    clean = MARK.sub('',text).strip()
+    clean = sin_comillas(MARK.sub('',text)).strip()
     recent = [t for t in history if t.get('role')=='model'][-3:]
     if not ENABLED or not matches or not clean or any(
             MARK.search(p.get('text','')) for t in recent for p in t.get('parts',[])):
@@ -385,7 +391,7 @@ def send_sticker(phone,name):
 
 
 def send_lines(phone,text,mid=None,token=None,start=0,watch=False):
-    lines = [s.strip() for s in text.splitlines() if s.strip()]
+    lines = [s.strip() for s in sin_comillas(text).splitlines() if s.strip()]
     result = {}
     sent = lines[:start]
     for i,line in enumerate(lines[start:],start):
