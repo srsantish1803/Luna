@@ -23,7 +23,7 @@ assert base.startswith('https://') or re.fullmatch(r'http://[\w-]+\.railway\.int
 allowed = set(env['ALLOWED_NUMBERS'].replace(' ','').split(','))
 assert all(re.fullmatch('[0-9]{7,15}', n) for n in allowed)
 assert instance and env['GEMINI_API_KEY'] and env['EVOLUTION_API_KEY']
-model = env.get('GEMINI_MODEL','gemini-3.5-flash-lite')
+model = env.get('GEMINI_MODEL','').strip() or 'gemini-3-flash-preview'
 prompt = Path('personalidad.txt').read_text()
 folder = Path(env.get('DATA_DIR','/data'))
 folder.mkdir(exist_ok=True, parents=True)
