@@ -484,16 +484,15 @@ def send_lines(phone,text,mid=None,token=None,start=0,watch=False):
         if sticker:
             if send_sticker(phone,sticker.group(1)):
                 sent.append(line)
-            elif not mid is None and not watch:
+            elif mid is not None and not watch and len(lines)==1:
                 post(base+'/message/sendText/'+quote(instance,safe=''),{'apikey':env['EVOLUTION_API_KEY']},
                      {'number':phone,'text':'no pude enviar el sticker, revisa los logs del bot'})
-
-            break
-        result = post(base+'/message/sendText/'+quote(instance,safe=''),
-                      {'apikey':env['EVOLUTION_API_KEY']},{'number':phone,'text':line})
-        if isinstance(result,dict) and result.get('status')=='ERROR':
-            raise RuntimeError('Evolution rejected message')
-        sent.append(line)
+        else:
+            result = post(base+'/message/sendText/'+quote(instance,safe=''),
+                          {'apikey':env['EVOLUTION_API_KEY']},{'number':phone,'text':line})
+            if isinstance(result,dict) and result.get('status')=='ERROR':
+                raise RuntimeError('Evolution rejected message')
+            sent.append(line)
         if mid is not None:
             with db() as checkpoint:
                 checkpoint.execute('UPDATE outgoing SET pos=? WHERE id=?',(i+1,mid))
