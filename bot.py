@@ -277,6 +277,8 @@ def parse_scene(text):
     phrase=match.group(1).strip()
     tail=match.group(2).strip()
     literal=sin_comillas(phrase+('\n'+tail if tail else '')).strip()
+    # Separate trailing keyboard laughter even when WhatsApp only wrapped the text visually.
+    literal = re.sub(r'(?<=\S)[ \t]+((?=[A-Z]*J)(?=[A-Z]*A)[JAHKSDLF]{6,}[!?]*)[ \t]*$', r'\n\1', literal, flags=re.M)
     return scene or '[escena indicada por el usuario]', literal or None
 
 
